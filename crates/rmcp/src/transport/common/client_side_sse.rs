@@ -308,6 +308,69 @@ pub(crate) trait SseStreamReconnect {
     }
 }
 
+/// A reconnected stream that stayed open this long was working, even if it was quiet,
+/// for example a notification stream that a proxy cuts when it is idle.
+const WORKING_STREAM_LIFETIME: Duration = Duration::from_secs(1);
+
+/// Upper bound for the growing delay between reconnects that the server accepts with an
+/// empty stream, so a server that does this while it is idle is still polled.
+const MAX_EMPTY_RECONNECT_DELAY: Duration = Duration::from_secs(60);
+
+/// A reconnect that the server accepted but that has not delivered an event yet.
+///
+/// A server can answer a resume it cannot serve with a success status and an empty
+/// stream. If that reset the retry count, the client would repeat the same resume
+/// at the first delay forever, whatever the policy's limit.
+#[derive(Debug, Clone, Copy)]
+struct UnprovenReconnect {
+    retry_times: usize,
+    connected_at: tokio::time::Instant,
+}
+
+impl UnprovenReconnect {
+    /// The retry count to continue from now that the stream has closed.
+    fn next_retry_times(self) -> usize {
+        if self.connected_at.elapsed() >= WORKING_STREAM_LIFETIME {
+            0
+        } else {
+            self.retry_times + 1
+        }
+    }
+}
+
+/// The delay before the next reconnect, or `None` if the policy has no retries left.
+///
+/// The first retry uses the server's `retry` value as is. Later ones never wait less
+/// than the policy asks for.
+fn reconnect_delay(
+    retry_policy: &dyn SseRetryPolicy,
+    server_retry_interval: Option<Duration>,
+    retry_times: usize,
+) -> Option<Duration> {
+    let interval = retry_policy.retry(retry_times)?;
+    Some(match server_retry_interval {
+        Some(server_interval) if retry_times == 0 => server_interval,
+        Some(server_interval) => server_interval.max(interval),
+        None => interval,
+    })
+}
+
+/// The retry count and delay to reconnect with after a stream closed, or `None` if the
+/// policy has no retries left.
+fn reconnect_after_close(
+    retry_policy: &dyn SseRetryPolicy,
+    server_retry_interval: Option<Duration>,
+    unproven_reconnect: Option<UnprovenReconnect>,
+) -> Option<(usize, Duration)> {
+    let retry_times = unproven_reconnect.map_or(0, UnprovenReconnect::next_retry_times);
+    let delay = reconnect_delay(retry_policy, server_retry_interval, retry_times)?;
+    let first_delay = reconnect_delay(retry_policy, server_retry_interval, 0)?;
+    Some((
+        retry_times,
+        delay.min(first_delay.max(MAX_EMPTY_RECONNECT_DELAY)),
+    ))
+}
+
 pin_project_lite::pin_project! {
     pub(crate) struct SseAutoReconnectStream<R>
     where R: SseStreamReconnect
@@ -316,6 +379,8 @@ pin_project_lite::pin_project! {
         reconnect_only_after_event_id: bool,
         last_event_id: Option<String>,
         server_retry_interval: Option<Duration>,
+        // The reconnect that opened the current stream, until that stream delivers an event.
+        unproven_reconnect: Option<UnprovenReconnect>,
         connector: R,
         #[pin]
         state: SseAutoReconnectStreamState<R::Future>,
@@ -333,6 +398,7 @@ impl<R: SseStreamReconnect> SseAutoReconnectStream<R> {
             reconnect_only_after_event_id: false,
             last_event_id: None,
             server_retry_interval: None,
+            unproven_reconnect: None,
             connector,
             state: SseAutoReconnectStreamState::Connected { stream },
         }
@@ -348,6 +414,7 @@ impl<R: SseStreamReconnect> SseAutoReconnectStream<R> {
             reconnect_only_after_event_id: true,
             last_event_id: None,
             server_retry_interval: None,
+            unproven_reconnect: None,
             connector,
             state: SseAutoReconnectStreamState::Connected { stream },
         }
@@ -362,6 +429,7 @@ impl<E: std::error::Error + Send> SseAutoReconnectStream<NeverReconnect<E>> {
             reconnect_only_after_event_id: false,
             last_event_id: None,
             server_retry_interval: None,
+            unproven_reconnect: None,
             connector: NeverReconnect {
                 error: Some(error_when_reconnect),
             },
@@ -409,6 +477,7 @@ where
                 SseAutoReconnectStreamStateProj::Connected { stream } => {
                     match ready!(stream.poll_next(cx)) {
                         Some(Ok(sse)) => {
+                            *this.unproven_reconnect = None;
                             if let Some(new_server_retry) = sse.retry {
                                 *this.server_retry_interval =
                                     Some(Duration::from_millis(new_server_retry));
@@ -463,18 +532,19 @@ where
                             }
                             this.connector
                                 .handle_stream_error(&e, this.last_event_id.as_deref());
-                            let interval = this
-                                .retry_policy
-                                .retry(0)
-                                .map(|interval| this.server_retry_interval.unwrap_or(interval));
-                            if let Some(interval) = interval {
+                            let reconnect = reconnect_after_close(
+                                this.retry_policy.as_ref(),
+                                *this.server_retry_interval,
+                                this.unproven_reconnect.take(),
+                            );
+                            if let Some((retry_times, interval)) = reconnect {
                                 tracing::debug!(
                                     ?interval,
                                     "sse stream errored, waiting before reconnecting"
                                 );
                                 SseAutoReconnectStreamState::WaitingNextRetry {
                                     sleep: tokio::time::sleep(interval),
-                                    retry_times: 0,
+                                    retry_times,
                                 }
                             } else {
                                 tracing::debug!("sse stream errored, no reconnect policy");
@@ -495,18 +565,19 @@ where
                             // Per SEP-1699, a graceful stream close is
                             // reconnectable.  If the server sent a `retry` field
                             // we MUST wait that long before reconnecting.
-                            let interval = this
-                                .retry_policy
-                                .retry(0)
-                                .map(|interval| this.server_retry_interval.unwrap_or(interval));
-                            if let Some(interval) = interval {
+                            let reconnect = reconnect_after_close(
+                                this.retry_policy.as_ref(),
+                                *this.server_retry_interval,
+                                this.unproven_reconnect.take(),
+                            );
+                            if let Some((retry_times, interval)) = reconnect {
                                 tracing::debug!(
                                     ?interval,
                                     "sse stream ended gracefully, reconnecting"
                                 );
                                 SseAutoReconnectStreamState::WaitingNextRetry {
                                     sleep: tokio::time::sleep(interval),
-                                    retry_times: 0,
+                                    retry_times,
                                 }
                             } else {
                                 tracing::debug!("sse stream terminated, no reconnect policy");
@@ -523,6 +594,10 @@ where
                     let retry_result = ready!(retrying.poll(cx));
                     match retry_result {
                         Ok(new_stream) => {
+                            *this.unproven_reconnect = Some(UnprovenReconnect {
+                                retry_times: *retry_times,
+                                connected_at: tokio::time::Instant::now(),
+                            });
                             SseAutoReconnectStreamState::Connected { stream: new_stream }
                         }
                         Err(e) => {
@@ -534,13 +609,12 @@ where
                                 return Poll::Ready(Some(Err(e)));
                             }
                             *retry_times += 1;
-                            if let Some(interval) = this.retry_policy.retry(*retry_times) {
-                                let interval = this
-                                    .server_retry_interval
-                                    .map(|server_retry_interval| {
-                                        server_retry_interval.max(interval)
-                                    })
-                                    .unwrap_or(interval);
+                            let interval = reconnect_delay(
+                                this.retry_policy.as_ref(),
+                                *this.server_retry_interval,
+                                *retry_times,
+                            );
+                            if let Some(interval) = interval {
                                 let sleep = tokio::time::sleep(interval);
                                 SseAutoReconnectStreamState::WaitingNextRetry {
                                     sleep,
@@ -1071,5 +1145,116 @@ mod tests {
         assert!(stream.next().await.is_none());
         assert_eq!(polls.load(Ordering::Relaxed), 1);
         assert_eq!(attempts.load(Ordering::Relaxed), 0);
+    }
+
+    /// Accepts every reconnect with a stream that optionally sends a priming event,
+    /// stays open for a while, and then closes without a message.
+    struct AcceptingReconnect {
+        primes: bool,
+        stays_open: Duration,
+        limit: usize,
+        reconnects: Arc<std::sync::Mutex<Vec<tokio::time::Instant>>>,
+    }
+
+    impl SseStreamReconnect for AcceptingReconnect {
+        type Error = TestReconnectError;
+        type Future = futures::future::Ready<Result<BoxedSseResponse, Self::Error>>;
+
+        fn retry_connection(&mut self, _last_event_id: Option<&str>) -> Self::Future {
+            let mut reconnects = self.reconnects.lock().unwrap();
+            if reconnects.len() == self.limit {
+                return futures::future::ready(Err(TestReconnectError::Reconnect));
+            }
+            reconnects.push(tokio::time::Instant::now());
+            let priming = self.primes.then(|| Ok(Sse::default().id("1").data("")));
+            let stays_open = self.stays_open;
+            let close = futures::stream::once(tokio::time::sleep(stays_open))
+                .filter_map(|()| futures::future::ready(None));
+            futures::future::ready(Ok(futures::stream::iter(priming).chain(close).boxed()))
+        }
+
+        fn classify_reconnect_error(&self, _error: &Self::Error) -> ReconnectErrorDisposition {
+            ReconnectErrorDisposition::Terminate
+        }
+    }
+
+    /// Runs a stream that closes at once and returns the seconds at which it reconnected.
+    async fn reconnect_seconds(
+        primes: bool,
+        stays_open: Duration,
+        policy: impl SseRetryPolicy + 'static,
+        limit: usize,
+    ) -> Vec<u64> {
+        let reconnects = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stream = SseAutoReconnectStream::new(
+            futures::stream::empty().boxed(),
+            AcceptingReconnect {
+                primes,
+                stays_open,
+                limit,
+                reconnects: reconnects.clone(),
+            },
+            Arc::new(policy),
+        );
+        let start = tokio::time::Instant::now();
+        stream.for_each(|_| futures::future::ready(())).await;
+        let reconnects = reconnects.lock().unwrap();
+        reconnects
+            .iter()
+            .map(|at| (*at - start).as_secs())
+            .collect()
+    }
+
+    fn three_retries() -> ExponentialBackoff {
+        ExponentialBackoff {
+            max_times: Some(3),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn empty_reconnects_back_off_and_stop_at_max_times() {
+        let seconds = reconnect_seconds(false, Duration::ZERO, three_retries(), 5).await;
+        assert_eq!(seconds, [1, 3, 7]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn empty_reconnects_without_a_delay_stop_at_max_times() {
+        let policy = FixedInterval {
+            max_times: Some(3),
+            duration: Duration::ZERO,
+        };
+        // A real empty response takes a moment to close.
+        let seconds = reconnect_seconds(false, Duration::from_millis(5), policy, 5).await;
+        assert_eq!(seconds, [0, 0, 0]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn empty_reconnect_delay_is_capped() {
+        let policy = ExponentialBackoff::default();
+        let seconds = reconnect_seconds(false, Duration::ZERO, policy, 9).await;
+        assert_eq!(seconds, [1, 3, 7, 15, 31, 63, 123, 183, 243]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reconnect_that_delivers_an_event_starts_over() {
+        let seconds = reconnect_seconds(true, Duration::ZERO, three_retries(), 5).await;
+        assert_eq!(seconds, [1, 2, 3, 4, 5]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quiet_working_reconnect_starts_over() {
+        let seconds = reconnect_seconds(false, Duration::from_secs(60), three_retries(), 5).await;
+        assert_eq!(seconds, [1, 62, 123, 184, 245]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quiet_working_stream_starts_over_after_a_long_outage() {
+        let reconnect = UnprovenReconnect {
+            retry_times: 6,
+            connected_at: tokio::time::Instant::now(),
+        };
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert_eq!(reconnect.next_retry_times(), 0);
     }
 }
